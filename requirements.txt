@@ -3,4 +3,5 @@ sentence-transformers
 pypdf
 python-docx
 numpy
+rank-bm25
 pytest

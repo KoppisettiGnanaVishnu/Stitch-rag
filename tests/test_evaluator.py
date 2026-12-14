@@ -124,6 +124,73 @@ def test_missing_citation_is_flagged(evaluator):
     )
 
 
+def test_sentence_style_citation_is_accepted(evaluator):
+
+    answer = (
+        "Students must maintain a minimum attendance of 75%.\n\n"
+        "Source: policy.pdf, page 1"
+    )
+
+    evaluation = evaluator.evaluate_answer(
+        "What is the minimum attendance?",
+        CONTEXT,
+        answer,
+        RESULTS
+    )
+
+    assert not any(
+        "lacks source citations" in issue.lower()
+        for issue in evaluation["issues"]
+    )
+
+
+def test_refusal_does_not_require_a_citation(evaluator):
+
+    answer = (
+        "There is no mention of a budget. The information "
+        "is unavailable in the provided documents."
+    )
+
+    evaluation = evaluator.evaluate_answer(
+        "What is the budget?",
+        CONTEXT,
+        answer,
+        RESULTS
+    )
+
+    assert not any(
+        "citation" in issue.lower()
+        for issue in evaluation["issues"]
+    )
+
+
+def test_invented_page_for_pageless_source_is_flagged(evaluator):
+
+    results = [{
+        "score": 0.8,
+        "text": "The library is open from 8 AM to 8 PM.",
+        "source": "notes.txt",
+        "page": None,
+    }]
+
+    answer = (
+        "The library is open from 8 AM to 8 PM. "
+        "(Source: notes.txt, page 1)"
+    )
+
+    evaluation = evaluator.evaluate_answer(
+        "When is the library open?",
+        "[Source: notes.txt]\nThe library is open from 8 AM to 8 PM.",
+        answer,
+        results
+    )
+
+    assert any(
+        "invents a page" in issue.lower()
+        for issue in evaluation["issues"]
+    )
+
+
 def test_evaluation_fields_are_bounded(evaluator):
 
     evaluation = evaluator.evaluate_answer(

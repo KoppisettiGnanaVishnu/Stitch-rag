@@ -6,9 +6,15 @@
 
 **Category:** Retrieval-Augmented Generation (RAG)
 
-Stitch is a Retrieval-Augmented Generation (RAG) system that answers questions **strictly from your own documents** — PDFs, Word files and plain text — with source citations and per-answer confidence scoring. Everything runs locally: embeddings and generation never leave your machine.
+Stitch is a Retrieval-Augmented Generation (RAG) system that answers questions **strictly from your own documents** — PDFs, Word files and plain text — with source citations and per-answer confidence scoring. Embeddings run locally; generation can be hosted via a Gemini API (or Ollama) so end users get no installs — everything else stays local.
 
 **What makes it different:** most RAG demos only show an answer. Stitch also tells you *how much to trust it* — every answer comes with a confidence, groundedness and completeness score, plus automatic flags for unsupported claims or missing citations.
+
+**Live demo:** <https://spiral-resolved-broadways.ngrok-free.dev>
+
+> The demo is a temporary tunnel from the developer machine to the local
+> Streamlit server. If ngrok shows a warning page, click **Visit Site**.
+> For a permanent public URL, follow the deployment section below.
 
 ---
 
@@ -16,9 +22,13 @@ Stitch is a Retrieval-Augmented Generation (RAG) system that answers questions *
 
 - 📄 **Multi-document workspace** — upload any mix of PDF / DOCX / TXT and query them together
 - 🔎 **Two retrieval strategies** — plain similarity search and Maximal Marginal Relevance (MMR) for diverse results
+- 🧲 **Hybrid + reranked retrieval** — BM25 keyword matching fused with dense vectors, then a cross-encoder reranker; neighbouring passages are pulled in for context
+- 🛑 **Refusal gate** — questions with no relevant passages are refused instead of answered from noise; a false "unavailable" is flagged when the context does contain the answer
+- 🧩 **Multi-part answers** — "A vs B" and multi-year questions retrieve an anchor query per part and the evaluator checks that every part is covered
+- 📊 **Table-aware chunking** — DOCX tables are extracted and table rows stay with their header, so column comparisons survive chunking
 - 📚 **Citations by default** — answers cite source filename and page number
-- 🚦 **Answer quality panel** — confidence, groundedness and completeness scores with issue detection (hallucination and citation checks)
-- 🔒 **Fully local** — Ollama for generation, `all-MiniLM-L6-v2` for embeddings
+- 🚦 **Answer quality panel** — confidence, groundedness and completeness scores with issue detection (self-contradiction, missing figures, dropped caveats, hallucination and citation checks)
+- 🔒 **Local-first** — Ollama for local generation, `bge-small-en-v1.5` for embeddings; pluggable Gemini API for hosted deployments
 - ⚙️ **Configurable** — chunk size, overlap, top-k, models and more via a single config class
 
 ## Architecture
@@ -33,12 +43,13 @@ Stitch is a Retrieval-Augmented Generation (RAG) system that answers questions *
                       │      RAGPipeline (src/rag)   │
                       └──────────────────────────────┘
 
-  1. document_loader  → PDF/DOCX/TXT → {text, source, page}
-  2. chunker          → sentence-boundary chunks with overlap
-  3. embeddings       → all-MiniLM-L6-v2 (sentence-transformers)
-  4. retriever        → cosine similarity, top-k or MMR
-  5. generator        → Ollama (llama3.2:3b), grounded prompt
-  6. evaluator        → confidence · groundedness · issues
+  1. document_loader  → PDF/DOCX/TXT (incl. DOCX tables) → {text, source, page}
+  2. chunker          → structure-aware chunks: tables/lists kept intact, header repeated when split
+  3. embeddings       → BAAI/bge-small-en-v1.5 (falls back to MiniLM)
+  4. retriever        → hybrid BM25 + dense (RRF), top-k or MMR; anchor queries for multi-part questions
+  5. reranker         → cross-encoder; weak matches are refused
+  6. generator        → Local (default) or Gemini (hosted), shared grounded prompt
+  7. evaluator        → confidence · groundedness · issues
 ```
 
 ## Project structure
@@ -54,7 +65,7 @@ data/           Sample documents
 
 ## Setup
 
-Requirements: Python 3.11+ and [Ollama](https://ollama.com).
+Requirements: Python 3.11+, uv, and either Ollama or Google Gemini API.
 
 ```bash
 # 1. Install dependencies (uv)
@@ -63,11 +74,12 @@ uv sync
 # ...or with pip
 pip install -r requirements.txt
 
-# 2. Install the local generation model
-ollama pull llama3.2:3b
-
-# 3. Make sure the Ollama app/service is running
+# 2. Choose your backend:
+#   - Local (default): Ollama pull llama3.2:3b
+#   - Hosted: set STITCH_LLM_PROVIDER=gemini in .streamlit/secrets.toml
 ```
+
+If using Gemini, ensure `.streamlit/secrets.toml` contains `GEMINI_API_KEY`, `STITCH_LLM_PROVIDER = "gemini"`, `STITCH_GEMINI_MODEL = "gemini-3.5-flash-lite"`.
 
 ## Usage
 
@@ -76,6 +88,29 @@ ollama pull llama3.2:3b
 ```bash
 streamlit run app/main.py
 ```
+
+For a public deployment, push to **Streamlit Community Cloud** (or use Docker Compose) so end users open `http://<domain>/streamlit` — no installs needed.
+
+### Make it public (temporary, 1 minute)
+
+Expose the running local app with an ngrok tunnel:
+
+```bash
+streamlit run app/main.py --server.port 8501 &
+ngrok http 8501
+```
+
+Use the `https://...ngrok-free.dev` URL ngrok prints. Keep the machine
+running; the tunnel closes when ngrok or the laptop stops.
+
+### Make it public (permanent)
+
+1. Push this repository to GitHub.
+2. Deploy to **Streamlit Community Cloud** and select `app/main.py`.
+3. In **Settings → Secrets**, paste the Gemini secrets block from below.
+4. Open the generated `https://<app>.streamlit.app` URL.
+
+Alternative permanent hosts: Docker on a VPS or Oracle Cloud Always Free.
 
 1. Upload documents in the sidebar → **PROCESS DOCUMENTS**
 2. Ask questions in the chat; expand **VIEW SOURCES** to see the passages behind each answer
@@ -111,7 +146,7 @@ print(result["evaluation"])   # confidence, groundedness, verdict, issues
 pytest tests/ -q
 ```
 
-Note: the pipeline integration tests (`test_rag_pipeline.py`) use `data/psy-ca1.pdf` and call the Ollama generator, so Ollama must be running. The evaluator tests run instantly with no external services.
+Note: the pipeline integration tests (`test_rag_pipeline.py`) use `data/psy-ca1.pdf` and call the Gemini generator (via `.streamlit/secrets.toml`), so a live API key is required for those tests. The evaluator tests run instantly with no external services.
 
 ## Configuration
 
@@ -119,15 +154,23 @@ All defaults live in `src/rag/config.py` (`RAGConfig`):
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `chunk_size` / `chunk_overlap` | 200 / 40 | Sentence-based chunking |
-| `top_k` | 3 | Passages retrieved per query |
-| `candidate_k`, `lambda_param` | 10, 0.7 | MMR candidate pool and relevance/diversity balance |
-| `generator_model` | `llama3.2:3b` | Ollama model used for answers |
-| `embedding_model` | `all-MiniLM-L6-v2` | sentence-transformers model |
+| `chunk_size` / `chunk_overlap` | 1000 / 200 | Structure-aware chunking (tables/lists kept intact) |
+| `top_k` | 6 | Passages retrieved per query |
+| `compound_top_k` | 10 | Wider context for multi-part questions |
+| `multi_query_enabled` / `max_subqueries` | true / 4 | Anchor queries per year/item in multi-part questions |
+| `candidate_k`, `lambda_param` | 20, 0.7 | MMR candidate pool and relevance/diversity balance |
+| `hybrid_enabled` / `rerank_enabled` | true / true | BM25 + dense fusion and cross-encoder reranking |
+| `neighbor_expansion` | 1 | Neighbouring chunks added around each hit |
+| `min_relevance` / `min_dense_score` | 0.01 / 0.52 | Refuse when both signals are weak |
+| `llm_provider` | `ollama` | Answer backend: `ollama` (local) or `gemini` (hosted) |
+| `generator_model` | `llama3.2:3b` / `gemini-3.5-flash-lite` | Model used for answers (per provider) |
+| `embedding_model` | `BAAI/bge-small-en-v1.5` | sentence-transformers model (MiniLM fallback) |
 | `temperature` | 0.1 | Low = strictly grounded answers |
 
 ## Roadmap
 
+- [x] Hybrid BM25 + dense retrieval with cross-encoder reranking
+- [x] Relevance gate + document-scoped conversation (no cross-document leakage)
 - [x] Evaluator wired into the UI with per-answer quality scores
 - [x] Central config (`RAGConfig`) for all pipeline settings
 - [x] Streaming answers and conversation memory
@@ -138,6 +181,71 @@ All defaults live in `src/rag/config.py` (`RAGConfig`):
 - [ ] Repeatable evaluation benchmark with published metrics
 - [x] Docker Compose setup (app + Ollama sidecar, persistent volumes)
 - [x] FastAPI service mode (platform API: /index, /ask, /health)
+
+## Deployment with the Gemini API (no Ollama for users)
+
+For a public deployment, end users should not install anything. Keep
+retrieval on the server and use a hosted LLM for generation:
+
+```
+Browser → Streamlit server → local retrieval (bge + BM25 + reranker)
+                           → Gemini API → grounded answer
+```
+
+Only the retrieved passages are sent to Gemini. Users just open the URL.
+
+### 1. Get a Gemini API key
+
+1. Open [Google AI Studio](https://aistudio.google.com/app/apikey).
+2. Sign in with a Google account.
+3. Click **Create API key** and copy the value (starts with `AIza...`).
+4. Check the free-tier limits on the [pricing page](https://ai.google.dev/pricing).
+
+### 2. Provide the key (server-side only)
+
+Never commit the key or expose it to the browser. Pick one method:
+
+**Local / self-hosted** — create `.streamlit/secrets.toml`:
+
+```toml
+GEMINI_API_KEY = "AIza..."
+STITCH_LLM_PROVIDER = "gemini"
+STITCH_GEMINI_MODEL = "gemini-3.5-flash-lite"
+```
+
+A template lives at `.streamlit/secrets.toml.example`; the real file is
+git-ignored. Alternatively use environment variables:
+
+```bash
+export GEMINI_API_KEY="AIza..."
+export STITCH_LLM_PROVIDER=gemini
+export STITCH_GEMINI_MODEL=gemini-3.5-flash-lite
+```
+
+**Streamlit Community Cloud** — in the app dashboard open
+**Settings → Secrets** and paste the same TOML. The app copies those
+values into the environment before initializing the pipeline.
+
+**FastAPI mode** — export the same variables (or use your host's
+secret manager) before running `uvicorn rag.api:app`.
+
+### 3. Run
+
+```bash
+# Local development (Ollama, fully private)
+STITCH_LLM_PROVIDER=ollama streamlit run app/main.py
+
+# Hosted generation (Gemini API — no Ollama needed)
+STITCH_LLM_PROVIDER=gemini streamlit run app/main.py
+```
+
+### Notes
+
+- `STITCH_GENERATOR_MODEL` overrides the model for whichever provider is active.
+- The free tier has rate limits; add per-session limits for public traffic.
+- On the free tier, prompts may be used by Google under their terms. For
+  confidential documents, use a paid tier or keep `STITCH_LLM_PROVIDER=ollama`.
+- Embeddings and reranking stay local, so no document vectors leave the server.
 
 ## Deployment (Docker)
 
@@ -161,6 +269,17 @@ Override the model or port:
 STITCH_GENERATOR_MODEL=mistral:7b STITCH_PORT=9090 docker compose up -d
 ```
 
+To use the hosted Gemini backend in Docker, pass the environment
+variables to the `stitch` service (the bundled Ollama sidecar then
+simply goes unused):
+
+```bash
+export GEMINI_API_KEY="AIza..."
+export STITCH_LLM_PROVIDER=gemini
+export STITCH_GEMINI_MODEL=gemini-3.5-flash-lite
+docker compose up -d
+```
+
 ## API mode (FastAPI)
 
 Stitch also ships as a REST service:
@@ -181,7 +300,7 @@ Interactive docs at `http://localhost:8000/docs`.
 ## Benchmarks
 
 Measured on `data/sample.txt` (5 answerable + 2 unanswerable questions),
-`llama3.2:3b` via Ollama, CPU (Apple Silicon):
+`gemini-3.5-flash-lite` via Gemini API, CPU (Apple Silicon):
 
 | Metric | Result |
 |---|---|
@@ -191,7 +310,7 @@ Measured on `data/sample.txt` (5 answerable + 2 unanswerable questions),
 | Citation rate | 5/7 (71%) |
 | Avg. answer latency | ~3.6 s |
 
-Reproduce: `python scripts/benchmark.py` (requires Ollama).
+Reproduce: `python scripts/benchmark.py` (requires Gemini API or Ollama).
 
 ## License
 

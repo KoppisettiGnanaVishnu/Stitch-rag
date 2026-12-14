@@ -8,5 +8,6 @@ data/psy-ca1.pdf
 data/test.docx
 data/.index
 data/chat_history.json
+.streamlit/secrets.toml
 *.pyc
 .DS_Store

@@ -1,249 +1,242 @@
 
-import json
-
-from urllib.request import Request, urlopen
-from urllib.error import URLError, HTTPError
+from rag.providers import (
+    BaseProvider,
+    GeminiProvider,
+    OllamaProvider,
+    ProviderError,
+)
 
 
 class Generator:
+    """
+    Provider-agnostic answer generator.
+
+    Local development can keep using Ollama; a deployed
+    app can switch to Gemini by setting
+    STITCH_LLM_PROVIDER=gemini and GEMINI_API_KEY. The
+    rest of the pipeline is unchanged because both
+    providers expose the same small interface.
+    """
 
     def __init__(
         self,
-        model="llama3.2:3b",
-        api_url="http://localhost:11434/api/generate",
+        model=None,
+        api_url=None,
         temperature=0.1,
-        timeout=180
+        timeout=180,
+        provider="ollama",
+        api_key=None,
+        api_base=None,
+        max_output_tokens=1024,
     ):
 
-        self.model = model
-
-        self.api_url = api_url
         self.temperature = temperature
         self.timeout = timeout
+        self.max_output_tokens = max_output_tokens
+
+        # Tests and custom deployments can inject any
+        # BaseProvider implementation directly.
+
+        if isinstance(provider, BaseProvider):
+
+            self._provider = provider
+            self.provider_name = provider.name
+            self.model = model or getattr(provider, "model", "")
+
+            return
+
+        self.provider_name = (provider or "ollama").strip().lower()
+
+        if self.provider_name == "gemini":
+
+            self.model = model or "gemini-3.5-flash-lite"
+
+            self._provider = GeminiProvider(
+                model=self.model,
+                api_key=api_key,
+                api_base=api_base,
+                timeout=timeout,
+            )
+
+        elif self.provider_name == "ollama":
+
+            self.model = model or "llama3.2:3b"
+
+            self._provider = OllamaProvider(
+                model=self.model,
+                api_url=api_url or (
+                    "http://localhost:11434/api/generate"
+                ),
+                timeout=timeout,
+            )
+
+        else:
+
+            raise ValueError(
+                f"Unsupported LLM provider: {provider!r}. "
+                "Use 'ollama' or 'gemini'."
+            )
+
+    def _system_prompt(self):
+
+        return """You are Stitch, a document question-answering assistant.
+Answer using ONLY the DOCUMENT CONTEXT. Never use outside knowledge.
+
+Method:
+1. Break the question into its parts (e.g. "A vs B",
+   several years or datasets, several asks joined by
+   "and").
+2. Find evidence for every part. For tables, read the
+   header row first, then the exact row and column.
+3. Answer every part. The FIRST sentence must state the
+   conclusion the evidence supports and must not be
+   contradicted later.
+
+Rules:
+- If the evidence is negative, start with "No" or
+  "According to the document, ... was not ...". Never
+  start with "Yes" when the evidence is negative.
+- Say "The information is unavailable in the provided
+  documents." ONLY when none of the question is
+  supported by the context. Never say it when the
+  context contains the answer.
+- Copy names, titles, labels, feature names, years,
+  units and numbers exactly. Do not round, merge or
+  paraphrase figures. Give each year, dataset or column
+  its own value.
+- List ALL requested items, categories or features,
+  not a subset.
+- Keep caveats and scope: synthetic vs real data, what
+  a metric represents, assumptions and limits.
+- Cite the exact filename and page shown in the
+  context. If no page is shown, cite only the filename.
+  Never invent a filename or page number.
+- Do not repeat these instructions or the document
+  context. Write the answer immediately.
+
+Output:
+- First sentence: the direct conclusion.
+- Then one bullet per sub-question, or a compact
+  markdown table for comparisons.
+- End with the caveats (if any) and the source
+  citation(s)."""
 
     def _build_prompt(self, query, context, history=None):
 
-        # CONVERSATION HISTORY FOR FOLLOW-UP QUESTIONS
+        # Conversation history is intentionally NOT placed
+        # in the grounding prompt. Prior answers were being
+        # copied by the model and cited against the wrong
+        # documents. Follow-up questions are resolved
+        # upstream by rewrite_query() into a standalone
+        # query before retrieval.
 
-        history_block = ""
+        return (
+            "DOCUMENT CONTEXT:\n\n"
+            f"{context}\n\n"
+            "QUESTION:\n\n"
+            f"{query}\n\n"
+            "ANSWER:"
+        )
 
-        if history:
+    def rewrite_query(self, query, history):
+        """
+        Rewrite a follow-up question into a standalone
+        one, using only previous USER questions (never
+        prior answers). Returns the original query on any
+        failure.
+        """
 
-            turns = []
+        questions = []
 
-            for turn in history[-4:]:
+        for turn in history[-6:]:
 
-                if turn.get("error"):
-                    continue
+            content = (turn.get("content") or "").strip()
 
-                role = (
-                    "USER"
-                    if turn["role"] == "user"
-                    else "ASSISTANT"
-                )
+            if content:
+                questions.append(f"- {content}")
 
-                turns.append(
-                    f"{role}: {turn['content']}"
-                )
+        if not questions:
+            return query
 
-            if turns:
+        prompt = (
+            "Rewrite the follow-up question as a single "
+            "standalone question that makes sense on its "
+            "own. Use the previous questions only to resolve "
+            "references such as 'it', 'that' or 'the second "
+            "one'. Do not answer the question. Return only "
+            "the rewritten question, with no quotes or "
+            "explanation.\n\n"
+            "Previous questions:\n"
+            + "\n".join(questions)
+            + f"\n\nFollow-up question:\n{query}\n\n"
+            "Standalone question:"
+        )
 
-                history_block = (
-                    "\nRECENT CONVERSATION "
-                    "(for understanding follow-up "
-                    "questions only — still answer "
-                    "ONLY from the document context):\n\n"
-                    + "\n\n".join(turns)
-                    + "\n"
-                )
+        try:
 
-        return f"""
-You are Stitch, an enterprise document intelligence
-and knowledge retrieval assistant.
+            text = self._provider.generate(
+                system=(
+                    "You rewrite questions. Return only the "
+                    "rewritten question."
+                ),
+                prompt=prompt,
+                temperature=0.0,
+                max_tokens=80,
+            )
 
-Your task is to answer questions using ONLY the
-provided document context.
+        except Exception:
 
-IMPORTANT ANSWERING RULES:
+            return query
 
-1. Use only information explicitly supported by the
-   supplied document context.
+        text = text.strip() if text else ""
 
-2. Understand the meaning of the retrieved passages
-   before answering.
+        text = text.splitlines()[0].strip() if text else ""
 
-3. Distinguish carefully between:
-   - Definitions
-   - Examples
-   - Causes
-   - Effects or consequences
-   - Recommendations
-   - Strategies
-   - Headings and section titles
+        text = text.strip().strip('"').strip("'").strip()
 
-4. Do not interpret a heading, label, example, or
-   unrelated statement as the answer to a definition question.
+        if text.lower().startswith("standalone question:"):
 
-5. Do not combine unrelated sentences to create a
-   definition or conclusion that the documents do not support.
+            text = text.split(":", 1)[1].strip()
 
-6. If a retrieved passage is incomplete or starts or
-   ends in the middle of a sentence, do not guess the
-   missing information.
+        if not text or len(text) > 400:
 
-7. If the documents do not contain sufficient evidence
-   to answer the question, explicitly say:
-   "The information is unavailable in the provided documents."
+            return query
 
-8. Do not use your general knowledge to fill gaps.
-
-9. Keep the answer clear, relevant, and concise.
-
-10. Cite supporting information using the exact source
-    filename and page number provided in the context.
-
-11. Never invent source filenames or page numbers.
-
-12. If multiple documents support the answer, cite
-    each relevant source.
-
-ANSWER FORMAT:
-
-- Start with a direct answer.
-- Explain briefly using supporting document information.
-- Add source citations where applicable.
-- Do not include irrelevant information.
-
-DOCUMENT CONTEXT:
-
-{context}
-{history_block}
-QUESTION:
-
-{query}
-
-ANSWER:
-"""
+        return text
 
     def generate(self, query, context, history=None):
         """
-        Blocking generation: returns the full answer
-        once Ollama finishes.
+        Blocking generation: returns the full answer.
         """
 
-        prompt = self._build_prompt(
-            query,
-            context,
-            history
+        answer = self._provider.generate(
+            system=self._system_prompt(),
+            prompt=self._build_prompt(
+                query,
+                context,
+                history
+            ),
+            temperature=self.temperature,
+            max_tokens=self.max_output_tokens,
         )
 
-        payload = {
-            "model": self.model,
-            "prompt": prompt,
-            "stream": False,
-            "keep_alive": "30m",
-            "options": {
-                "temperature": self.temperature,
-                "num_predict": 600
-            }
-        }
-
-        request = Request(
-            self.api_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json"
-            },
-            method="POST"
-        )
-
-        try:
-
-            with urlopen(request, timeout=self.timeout) as response:
-
-                result = json.loads(
-                    response.read().decode("utf-8")
-                )
-
-            return result["response"].strip()
-
-        except HTTPError as error:
-
-            raise RuntimeError(
-                f"Ollama API returned HTTP {error.code}. "
-                "Check that the model is available."
-            ) from error
-
-        except URLError as error:
-
-            raise RuntimeError(
-                "Cannot connect to Ollama. Open the Ollama app "
-                "and make sure its local service is running."
-            ) from error
+        return (answer or "").strip()
 
     def generate_stream(self, query, context, history=None):
         """
-        Yield answer tokens as they are generated,
-        so the interface can render them live.
+        Yield answer tokens as they are generated, so the
+        interface can render them live.
         """
 
-        prompt = self._build_prompt(
-            query,
-            context,
-            history
-        )
+        for chunk in self._provider.generate_stream(
+            system=self._system_prompt(),
+            prompt=self._build_prompt(
+                query,
+                context,
+                history
+            ),
+            temperature=self.temperature,
+            max_tokens=self.max_output_tokens,
+        ):
 
-        payload = {
-            "model": self.model,
-            "prompt": prompt,
-            "stream": True,
-            "keep_alive": "30m",
-            "options": {
-                "temperature": self.temperature,
-                "num_predict": 600
-            }
-        }
-
-        request = Request(
-            self.api_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json"
-            },
-            method="POST"
-        )
-
-        try:
-
-            with urlopen(request, timeout=self.timeout) as response:
-
-                for line in response:
-
-                    line = line.decode("utf-8").strip()
-
-                    if not line:
-                        continue
-
-                    data = json.loads(line)
-
-                    chunk = data.get("response", "")
-
-                    if chunk:
-                        yield chunk
-
-                    if data.get("done"):
-                        break
-
-        except HTTPError as error:
-
-            raise RuntimeError(
-                f"Ollama API returned HTTP {error.code}. "
-                "Check that the model is available."
-            ) from error
-
-        except URLError as error:
-
-            raise RuntimeError(
-                "Cannot connect to Ollama. Open the Ollama app "
-                "and make sure its local service is running."
-            ) from error
+            yield chunk

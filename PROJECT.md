@@ -42,25 +42,33 @@ Upload (PDF/DOCX/TXT)
 1. DOCUMENT LOADER ──── pypdf page-by-page extraction; preserves
         │                {text, source filename, page number} metadata
         ▼
-2. CHUNKER ──────────── sentence-boundary chunking (never cuts a
-        │                sentence in half), word-level splitting for
-        ▼                oversized sentences, sentence-based overlap
-3. EMBEDDINGS ───────── all-MiniLM-L6-v2 (sentence-transformers)
+2. CHUNKER ──────────── structure-aware chunking: sentences are never
+        │                cut, and table rows stay with their header
+        │                (header repeated when a table must be split);
+        ▼                DOCX tables are extracted, lists stay intact
+3. EMBEDDINGS ───────── BAAI/bge-small-en-v1.5 (sentence-transformers;
+        │                falls back to all-MiniLM-L6-v2 offline)
+        ▼
+4. RETRIEVER ────────── hybrid BM25 + dense vectors fused with
+        │                Reciprocal Rank Fusion, or MMR for diversity;
+        │                multi-part questions add an anchor query per
+        ▼                year/item so every part can surface
+        ▼
+5. RERANK + GATE ────── cross-encoder reranks the candidate pool;
+        │                passages where both dense and rerank
+        │                signals are weak trigger a refusal
+        ▼
+6. CONTEXT BUILDER ──── neighbouring chunks + "[Source: file.pdf, Page: N]"
         │
         ▼
-4. RETRIEVER ────────── two strategies:
-        │                • similarity search (plain top-k cosine)
-        │                • MMR — Maximal Marginal Relevance for diversity
+7. GENERATOR ────────── Ollama locally or Gemini in production (temperature 0.1)
+        │                with a decomposition + self-check prompt: answer
+        │                every part, align the conclusion with the evidence,
+        │                preserve exact names/figures/caveats, cite sources
         ▼
-5. CONTEXT BUILDER ──── "[Source: file.pdf, Page: N]" + passage text
-        │
-        ▼
-6. GENERATOR ────────── Ollama (llama3.2:3b, temperature 0.1) with a
-        │                12-rule grounded prompt: answer ONLY from
-        │                context, refuse when evidence is insufficient,
-        ▼                cite sources, never invent page numbers
-7. EVALUATOR ────────── confidence · groundedness · completeness ·
-        │                hallucination checks · citation compliance
+8. EVALUATOR ────────── confidence · groundedness · completeness ·
+        │                self-contradiction · missing parts/figures ·
+        │                dropped caveats · hallucination · citations
         ▼
 ANSWER + QUALITY VERDICT (🟢 confident / 🟡 partial / 🔴 unconfident)
 ```
@@ -68,6 +76,12 @@ ANSWER + QUALITY VERDICT (🟢 confident / 🟡 partial / 🔴 unconfident)
 **Design decisions that matter:**
 
 - **Sentence-boundary chunking** instead of fixed character windows, so passages never begin or end mid-sentence (the prompt explicitly instructs the model not to guess across cut sentences).
+- **Hybrid retrieval + reranking**: BM25 catches exact terms (codes, IDs, numbers) that embeddings miss, Reciprocal Rank Fusion combines both rankings, and a cross-encoder reranks the shortlist.
+- **Multi-part retrieval**: comparison and multi-year questions are detected and an extra anchor query is issued for each part ("June 2024", "October 2026"), then all candidate chunks are merged before reranking — so one side of a comparison cannot crowd out the other.
+- **Refusal gate**: if both the reranker and dense similarity say nothing is relevant, the system refuses without calling the model — the main defence against confident wrong answers.
+- **Answer-structure evaluation**: the evaluator separately flags self-contradictory openers ("Yes … was not possible"), false "unavailable" answers when the context does contain the answer, missing comparison sides, omitted exact figures, vague quantifiers and dropped caveats.
+- **Structure-aware chunking**: DOCX tables are serialised with ` | ` separators, table rows stay with their header, and a table that must be split repeats its header in each chunk. Context assembly orders passages by source and position so rows stay contiguous.
+- **No answer-history injection**: prior assistant answers are never fed back to the generator (they caused cross-document contamination). Follow-ups are resolved by rewriting the question into a standalone query first.
 - **MMR retrieval** (lambda = 0.7) balances relevance against redundancy: it picks passages that are similar to the query *and dissimilar to each other*.
 - **Refusal as a feature**: the system is engineered to say "The information is unavailable in the provided documents" rather than guess — and a test asserts this behavior.
 - **Local-first**: embeddings and generation both run on-device via Ollama.
@@ -86,8 +100,9 @@ src/rag/        Core pipeline
   document_loader.py  PDF/DOCX/TXT → metadata-aware documents
   chunker.py          Sentence-boundary chunking with overlap
   embeddings.py       sentence-transformers wrapper
-  retriever.py        Pure-Python cosine similarity + MMR implementation
-  generator.py        Ollama client, grounded prompt, history support
+  retriever.py        BM25 + dense fusion (RRF) + MMR, NumPy cosine
+  reranker.py         Cross-encoder reranker with soft fallback
+  generator.py        Ollama client, grounded prompt, query rewriting
   evaluator.py        Heuristic trust scoring engine
 evaluation/     Retrieval benchmarks (normal vs MMR), confidence tests
 tests/          pytest suite (evaluator unit tests + pipeline integration)
@@ -101,7 +116,7 @@ tests/          pytest suite (evaluator unit tests + pipeline integration)
 
 It then applies **hallucination heuristics** (unsupported dates/years, unsupported percentages and statistics, contradiction detection) that halve the confidence when triggered, and a **citation compliance check** (are sources cited, and do the cited sources actually exist in the retrieval results?). Output: a 0–1 confidence score and a verdict.
 
-**Conversation awareness:** recent turns are passed to the generator so follow-up questions ("what about the exam fee?") resolve correctly — while the prompt still forbids answering from history instead of documents.
+**Conversation awareness:** follow-up questions ("what about the exam fee?") are rewritten into standalone queries using previous **user questions only**. Prior assistant answers are never placed in the generation prompt — they previously caused cross-document contamination.
 
 **Persistence:** chat history survives restarts (JSON on disk) and documents are embedded only once — the flat NumPy index (`data/.index/`, keyed by content hash) reloads previously-seen documents instantly.
 
@@ -141,8 +156,8 @@ The trust layer is also *transparent about its own limits*: the evaluator is exp
 |---|---|---|
 | Language | Python 3.11 | Ecosystem for ML/NLP |
 | UI | Streamlit + custom CSS | Rapid app development with full design control |
-| Embeddings | sentence-transformers `all-MiniLM-L6-v2` | Fast, high-quality, runs locally on CPU |
-| Generation | Ollama · `llama3.2:3b` | Fully local inference, no data leaves the machine |
+| Embeddings | sentence-transformers `bge-small-en-v1.5` (MiniLM fallback) | Stronger retrieval than MiniLM, still fast on CPU |
+| Generation | Ollama `llama3.2:3b` (local) or Gemini API (hosted) | Private by default; hosted mode needs no install for users |
 | Document parsing | pypdf, python-docx | Page-level metadata for PDFs |
 | Retrieval | Custom implementation | Cosine similarity + MMR written from scratch for transparency |
 | Testing | pytest | 5 evaluator unit tests + pipeline integration tests |
@@ -154,6 +169,8 @@ The trust layer is also *transparent about its own limits*: the evaluator is exp
 
 **Done**
 - [x] Full RAG pipeline with source + page citations
+- [x] Hybrid retrieval (BM25 + embeddings) with Reciprocal Rank Fusion
+- [x] Cross-encoder reranking with a two-signal refusal gate
 - [x] Answer quality evaluation (confidence / groundedness / completeness / verdict / issues)
 - [x] Dual retrieval strategies (similarity + MMR) with UI toggle
 - [x] Chat history persistence + follow-up question awareness
@@ -164,8 +181,8 @@ The trust layer is also *transparent about its own limits*: the evaluator is exp
 - [x] Evaluator test suite + regression coverage
 
 **Next — Retrieval quality**
-- [ ] Hybrid retrieval (BM25 + embeddings)
-- [ ] Cross-encoder reranking
+- [ ] Chunk inspector ("see how your document was indexed")
+- [ ] LLM-as-judge groundedness verification
 
 **Then — Experience**
 - [ ] Token streaming into the chat (perceived speed)
@@ -175,7 +192,7 @@ The trust layer is also *transparent about its own limits*: the evaluator is exp
 
 **Later — Scale & credibility**
 - [ ] Repeatable evaluation benchmark with published metrics (precision@k, refusal accuracy)
-- [ ] Pluggable LLM providers (OpenAI-compatible endpoints alongside Ollama)
+- [x] Pluggable LLM providers (Ollama + Gemini behind one interface)
 - [ ] Docker Compose one-command deployment
 - [ ] FastAPI mode for programmatic access
 - [ ] CI (GitHub Actions)

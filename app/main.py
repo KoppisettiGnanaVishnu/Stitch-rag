@@ -1,10 +1,46 @@
 import html
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
 
 import streamlit as st
+
+
+def _load_streamlit_secrets():
+    """
+    Expose Streamlit Cloud secrets as environment
+    variables before RAGConfig is instantiated. Locally,
+    the same values can be set in .env / the shell.
+    """
+
+    keys = (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "STITCH_LLM_PROVIDER",
+        "STITCH_GENERATOR_MODEL",
+        "STITCH_GEMINI_MODEL",
+        "STITCH_GEMINI_API_BASE",
+        "STITCH_MAX_OUTPUT_TOKENS",
+        "STITCH_TEMPERATURE",
+    )
+
+    try:
+        secrets = st.secrets
+    except Exception:
+        return
+
+    for key in keys:
+
+        try:
+            if key in secrets and not os.environ.get(key):
+                os.environ[key] = str(secrets[key])
+        except Exception:
+            continue
+
+
+_load_streamlit_secrets()
 
 
 # ==================================================
@@ -35,6 +71,8 @@ RAG_MODULES = [
     "rag.chunker",
     "rag.embeddings",
     "rag.retriever",
+    "rag.reranker",
+    "rag.providers",
     "rag.generator",
     "rag.evaluator",
     "rag.pipeline",
@@ -1311,6 +1349,16 @@ with st.sidebar:
                     st.session_state.pipeline = pipeline
                     st.session_state.document_names = source_names
 
+                    # A new document set starts a fresh
+                    # conversation. Old answers about other
+                    # documents must never leak into this one
+                    # (this was the root of cross-document
+                    # contamination and false citations).
+
+                    st.session_state.messages = []
+
+                    save_history(st.session_state.messages)
+
                 st.success(
                     f"Workspace ready · "
                     f"{len(source_names)} document(s) · "
@@ -1530,7 +1578,10 @@ else:
                             )
 
                             page = result.get("page")
-                            score = result.get("score", 0)
+                            score = result.get(
+                                "rerank_score",
+                                result.get("score", 0)
+                            )
 
                             if page is not None:
                                 page_label = f"Page {page}"
@@ -1543,7 +1594,7 @@ else:
 
                             st.caption(
                                 f"{page_label} · "
-                                f"Similarity {score:.4f}"
+                                f"Relevance {score:.4f}"
                             )
 
                             st.write(result["text"])
@@ -1613,25 +1664,24 @@ else:
 
     if question:
 
-        st.session_state.messages.append({
-            "role": "user",
-            "content": question
-        })
-
-        st.session_state.messages.append({
-            "role": "user",
-            "content": question
-        })
-
         pipeline = st.session_state.pipeline
 
-        # Prior turns (excluding the question just asked,
-        # which is passed separately) for follow-up context
+        # Prior turns resolve follow-up references. Only
+        # user questions are used for rewriting; answers
+        # are never fed back to the model.
 
         history = [
-            m for m in st.session_state.messages[:-1]
-            if not m.get("error")
+            message
+            for message in st.session_state.messages
+            if not message.get("error")
         ]
+
+        st.session_state.messages.append({
+            "role": "user",
+            "content": question
+        })
+
+        mode = st.session_state.retrieval_mode
 
         try:
 
@@ -1639,27 +1689,36 @@ else:
                 "Searching your documents..."
             ):
 
-                results, context = pipeline.prepare(
-                    question
+                results, context, standalone = pipeline.prepare(
+                    question,
+                    history=history,
+                    mode=mode
                 )
 
             # STREAM THE ANSWER LIVE
 
             with st.chat_message("assistant"):
 
-                full_answer = st.write_stream(
-                    pipeline.generator.generate_stream(
-                        question,
-                        context,
-                        history=history
+                if not results:
+
+                    full_answer = pipeline.config.no_answer_message
+
+                    st.markdown(full_answer)
+
+                else:
+
+                    full_answer = st.write_stream(
+                        pipeline.generator.generate_stream(
+                            standalone,
+                            context
+                        )
                     )
-                )
 
             # Score the completed answer, then hand
             # over to the persisted conversation view
 
             evaluation = pipeline.evaluator.evaluate_answer(
-                question,
+                standalone,
                 context,
                 full_answer,
                 results

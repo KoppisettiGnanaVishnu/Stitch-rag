@@ -260,26 +260,20 @@ def create_app() -> FastAPI:
 
         started = time.time()
 
-        if strategy == "mmr":
-
-            results = pipeline.retrieve_mmr(
-                body.question
-            )
-
-        else:
-
-            results = pipeline.retrieve(body.question)
-
-        context = pipeline.create_context(results)
-
-        answer = pipeline.generator.generate(
+        results, context, standalone = pipeline.prepare(
             body.question,
-            context,
-            history=body.history
+            history=body.history,
+            mode=strategy,
         )
 
+        if not results:
+            answer = pipeline.config.no_answer_message
+        else:
+            answer = pipeline.generator.generate(standalone, context)
+            answer = pipeline.normalize_answer(answer)
+
         evaluation = pipeline.evaluator.evaluate_answer(
-            body.question,
+            standalone,
             context,
             answer,
             results

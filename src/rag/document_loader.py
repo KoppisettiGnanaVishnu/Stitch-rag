@@ -1,6 +1,51 @@
 from pathlib import Path
 from pypdf import PdfReader
 from docx import Document
+from docx.oxml.table import CT_Tbl
+from docx.oxml.text.paragraph import CT_P
+from docx.table import Table
+from docx.text.paragraph import Paragraph
+
+
+def iter_docx_blocks(document):
+    """
+    Yield paragraphs and tables in the order they appear,
+    so table rows are not silently dropped (python-docx's
+    .paragraphs skips tables entirely).
+    """
+
+    body = document.element.body
+
+    for child in body.iterchildren():
+
+        if isinstance(child, CT_P):
+            yield Paragraph(child, document)
+
+        elif isinstance(child, CT_Tbl):
+            yield Table(child, document)
+
+
+def table_to_text(table):
+    """
+    Serialise a table with explicit " | " separators so
+    the chunker can keep header and rows together.
+    """
+
+    rows = []
+
+    for row in table.rows:
+
+        cells = [
+            cell.text.replace("\n", " ").strip()
+            for cell in row.cells
+        ]
+
+        # Skip rows that are completely empty
+
+        if any(cells):
+            rows.append(" | ".join(cells))
+
+    return "\n".join(rows)
 
 
 def load_document_with_metadata(file_path):
@@ -36,16 +81,25 @@ def load_document_with_metadata(file_path):
 
         word_document = Document(str(file_path))
 
-        paragraphs = []
+        blocks = []
 
-        for paragraph in word_document.paragraphs:
+        for block in iter_docx_blocks(word_document):
 
-            paragraph_text = paragraph.text.strip()
+            if isinstance(block, Table):
 
-            if paragraph_text:
-                paragraphs.append(paragraph_text)
+                table_text = table_to_text(block)
 
-        document_text = "\n\n".join(paragraphs)
+                if table_text:
+                    blocks.append(table_text)
+
+            else:
+
+                paragraph_text = block.text.strip()
+
+                if paragraph_text:
+                    blocks.append(paragraph_text)
+
+        document_text = "\n\n".join(blocks)
 
         document = {
             "text": document_text,

@@ -1,5 +1,6 @@
 
 import math
+import re
 
 import numpy as np
 
@@ -29,6 +30,12 @@ class Retriever:
         self._norms = None
 
         self._prepare_matrix()
+
+        # BM25 keyword index for hybrid retrieval.
+        # None when rank_bm25 is unavailable, in which
+        # case search_hybrid falls back to dense only.
+
+        self._bm25 = self._build_bm25()
 
     # ------------------------------------------
     # Vectorized index preparation
@@ -61,6 +68,31 @@ class Retriever:
 
     def _matrix_available(self):
         return self._matrix is not None
+
+    # ------------------------------------------
+    # BM25 keyword index
+    # ------------------------------------------
+
+    @staticmethod
+    def _tokenize(text):
+        return re.findall(r"[a-z0-9]+", text.lower())
+
+    def _build_bm25(self):
+
+        try:
+            from rank_bm25 import BM25Okapi
+        except ImportError:
+            return None
+
+        corpus = [self._tokenize(chunk["text"]) for chunk in self.chunks]
+
+        if not corpus or not any(corpus):
+            return None
+
+        try:
+            return BM25Okapi(corpus)
+        except Exception:
+            return None
 
     # ------------------------------------------
     # Similarity primitives
@@ -215,7 +247,80 @@ class Retriever:
             chunk = self.chunks[item["index"]]
 
             results.append({
+                "index": item["index"],
                 "score": item["score"],
+                "text": chunk["text"],
+                "source": chunk["source"],
+                "page": chunk["page"]
+            })
+
+        return results
+
+    def search_hybrid(
+        self,
+        query,
+        query_embedding,
+        top_k=6,
+        candidate_k=20,
+        rrf_k=60
+    ):
+        """
+        Hybrid retrieval: fuse dense similarity with BM25
+        keyword ranking using Reciprocal Rank Fusion.
+
+        RRF is scale-free, so a cosine score and a BM25
+        score can be combined without normalisation. The
+        dense score is kept on each result for the
+        relevance gate and for display.
+        """
+
+        similarities = np.asarray(
+            self._query_similarities(query_embedding),
+            dtype="float32"
+        )
+
+        total = len(self.chunks)
+
+        order_dense = np.argsort(-similarities)
+        dense_rank = np.empty(total, dtype="float32")
+        dense_rank[order_dense] = np.arange(total)
+
+        if self._bm25 is not None:
+
+            sparse = np.asarray(
+                self._bm25.get_scores(self._tokenize(query)),
+                dtype="float32"
+            )
+
+            order_sparse = np.argsort(-sparse)
+            sparse_rank = np.empty(total, dtype="float32")
+            sparse_rank[order_sparse] = np.arange(total)
+
+            fused = (
+                1.0 / (rrf_k + 1.0 + dense_rank)
+                + 1.0 / (rrf_k + 1.0 + sparse_rank)
+            )
+
+        else:
+
+            fused = 1.0 / (rrf_k + 1.0 + dense_rank)
+
+        keep = min(max(candidate_k, top_k), total)
+
+        best = np.argsort(-fused)[:keep]
+
+        results = []
+
+        for index in best:
+
+            index = int(index)
+            chunk = self.chunks[index]
+
+            results.append({
+                "index": index,
+                "score": float(similarities[index]),
+                "dense_score": float(similarities[index]),
+                "hybrid_score": float(fused[index]),
                 "text": chunk["text"],
                 "source": chunk["source"],
                 "page": chunk["page"]
@@ -327,7 +432,9 @@ class Retriever:
             chunk = self.chunks[item["index"]]
 
             result = {
+                "index": item["index"],
                 "score": item["score"],
+                "dense_score": item["score"],
                 "text": chunk["text"],
                 "source": chunk["source"],
                 "page": chunk["page"]
