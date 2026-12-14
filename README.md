@@ -1,22 +1,39 @@
-# Stitch — Enterprise Document Intelligence & Knowledge Retrieval Platform
+# Stitch
 
+### Enterprise Document Intelligence & Knowledge Retrieval Platform
+
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Open%20App-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://stitch-rag-m957y2ihszcpccmp48j78y.streamlit.app/)
 [![CI](https://github.com/KoppisettiGnanaVishnu/Stitch-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/KoppisettiGnanaVishnu/Stitch-rag/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > *Connecting the threads of knowledge.*
 
 **Category:** Retrieval-Augmented Generation (RAG)
 
-Stitch is a Retrieval-Augmented Generation (RAG) system that answers questions **strictly from your own documents** — PDFs, Word files and plain text — with source citations and per-answer confidence scoring. Embeddings run locally; generation can be hosted via a Gemini API (or Ollama) so end users get no installs — everything else stays local.
+Stitch is a Retrieval-Augmented Generation (RAG) system that answers questions **strictly from your own documents** — PDFs, Word files and plain text — with source citations and per-answer confidence scoring. Embeddings run locally; generation is hosted through the Gemini API (with Ollama available for fully offline use), so end users need no installs and no GPU.
 
-**What makes it different:** most RAG demos only show an answer. Stitch also tells you *how much to trust it* — every answer comes with a confidence, groundedness and completeness score, plus automatic flags for unsupported claims or missing citations.
+**What makes it different:** most RAG demos only show an answer. Stitch also tells you *how much to trust it* — every answer comes with a confidence, groundedness and completeness score, plus automatic flags for unsupported claims, missing citations, contradictions and dropped caveats.
 
-**Live demo:** <https://spiral-resolved-broadways.ngrok-free.dev>
-
-> The demo is a temporary tunnel from the developer machine to the local
-> Streamlit server. If ngrok shows a warning page, click **Visit Site**.
-> For a permanent public URL, follow the deployment section below.
+**Try it live → [stitch-rag.streamlit.app](https://stitch-rag-m957y2ihszcpccmp48j78y.streamlit.app/)**
 
 ---
+
+## Contents
+
+- [Features](#features)
+- [Architecture](#architecture)
+- [Project structure](#project-structure)
+- [Setup](#setup)
+- [Usage](#usage)
+- [Tests](#tests)
+- [Configuration](#configuration)
+- [Deployment](#deployment-with-the-gemini-api-no-ollama-for-users)
+- [Docker](#deployment-docker)
+- [API mode](#api-mode-fastapi)
+- [Benchmarks](#benchmarks)
+- [Roadmap](#roadmap)
+- [License](#license)
 
 ## Features
 
@@ -48,7 +65,7 @@ Stitch is a Retrieval-Augmented Generation (RAG) system that answers questions *
   3. embeddings       → BAAI/bge-small-en-v1.5 (falls back to MiniLM)
   4. retriever        → hybrid BM25 + dense (RRF), top-k or MMR; anchor queries for multi-part questions
   5. reranker         → cross-encoder; weak matches are refused
-  6. generator        → Local (default) or Gemini (hosted), shared grounded prompt
+  6. generator        → Ollama (local) or Gemini (hosted), shared grounded prompt
   7. evaluator        → confidence · groundedness · issues
 ```
 
@@ -89,33 +106,42 @@ If using Gemini, ensure `.streamlit/secrets.toml` contains `GEMINI_API_KEY`, `ST
 streamlit run app/main.py
 ```
 
-For a public deployment, push to **Streamlit Community Cloud** (or use Docker Compose) so end users open `http://<domain>/streamlit` — no installs needed.
+1. Upload documents in the sidebar → **PROCESS DOCUMENTS**
+2. Ask questions in the chat; expand **VIEW SOURCES** to see the passages behind each answer
+3. Check the **ANSWER QUALITY** panel (🟢 confident / 🟡 partial / 🔴 unconfident) and detected issues
+4. Switch retrieval strategy in the sidebar: *normal* vs *diverse (MMR)*
 
-### Make it public (temporary, 1 minute)
+### Deploy your own copy
 
-Expose the running local app with an ngrok tunnel:
+The public demo runs on [Streamlit Community Cloud](https://share.streamlit.io/). To deploy your own:
+
+1. Push this repository to GitHub.
+2. Create a new app on [share.streamlit.io](https://share.streamlit.io/), selecting branch `main` and main file `app/main.py`.
+3. In **Settings → Secrets**, paste:
+
+   ```toml
+   GEMINI_API_KEY = "AIza..."
+   STITCH_LLM_PROVIDER = "gemini"
+   STITCH_GEMINI_MODEL = "gemini-3.5-flash-lite"
+   ```
+
+4. Deploy and share the generated `https://<app>.streamlit.app` URL.
+
+> The app must be set to **public** in Streamlit Cloud (Settings → Sharing)
+> for anonymous visitors to open it.
+
+Alternative hosts: Docker on a VPS, or Oracle Cloud Always Free ARM for a fully self-hosted, private deployment.
+
+### Quick local tunnel (optional)
+
+For a temporary share from your own machine:
 
 ```bash
 streamlit run app/main.py --server.port 8501 &
 ngrok http 8501
 ```
 
-Use the `https://...ngrok-free.dev` URL ngrok prints. Keep the machine
-running; the tunnel closes when ngrok or the laptop stops.
-
-### Make it public (permanent)
-
-1. Push this repository to GitHub.
-2. Deploy to **Streamlit Community Cloud** and select `app/main.py`.
-3. In **Settings → Secrets**, paste the Gemini secrets block from below.
-4. Open the generated `https://<app>.streamlit.app` URL.
-
-Alternative permanent hosts: Docker on a VPS or Oracle Cloud Always Free.
-
-1. Upload documents in the sidebar → **PROCESS DOCUMENTS**
-2. Ask questions in the chat; expand **VIEW SOURCES** to see the passages behind each answer
-3. Check the **ANSWER QUALITY** panel (🟢 confident / 🟡 partial / 🔴 unconfident) and detected issues
-4. Switch retrieval strategy in the sidebar: *normal* vs *diverse (MMR)*
+The `https://...ngrok-free.dev` URL works only while your machine and the tunnel stay running.
 
 ### Python API
 
@@ -146,7 +172,7 @@ print(result["evaluation"])   # confidence, groundedness, verdict, issues
 pytest tests/ -q
 ```
 
-Note: the pipeline integration tests (`test_rag_pipeline.py`) use `data/psy-ca1.pdf` and call the Gemini generator (via `.streamlit/secrets.toml`), so a live API key is required for those tests. The evaluator tests run instantly with no external services.
+Note: the pipeline integration tests (`test_rag_pipeline.py`) use `data/psy-ca1.pdf` and require a running Ollama model (or a configured provider). The evaluator, safety, and provider tests run instantly with no external services.
 
 ## Configuration
 
