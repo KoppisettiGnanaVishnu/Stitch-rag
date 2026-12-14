@@ -111,9 +111,11 @@ src/rag/        Core pipeline
   evaluator.py         confidence, groundedness, issue detection
   pipeline.py          end-to-end orchestration
   api.py               FastAPI service
-evaluation/     Retrieval and confidence benchmarks
+benchmarks/     QA benchmark data
+scripts/        Benchmark runner
 tests/          pytest suite
-data/           Sample documents
+data/           Sample documents and runtime index
+docs/           README assets
 ```
 
 ## Tech Stack
@@ -357,14 +359,15 @@ Reproduce with `python scripts/benchmark.py` (Gemini API or Ollama required).
 .
 ├── app/                  Streamlit application
 ├── src/rag/              Core RAG package
-├── evaluation/           Benchmark scripts
+├── benchmarks/           QA benchmark data
+├── scripts/              Benchmark runner
 ├── tests/                pytest suite
 ├── data/                 Sample documents and runtime index
 ├── docs/                 README assets
-├── notebook/             Exploration scripts
 ├── Dockerfile
 ├── docker-compose.yml
-└── pyproject.toml
+├── pyproject.toml
+└── LICENSE
 ```
 
 ## Roadmap
